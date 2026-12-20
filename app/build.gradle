@@ -1,0 +1,46 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'net.pretoriusse.xtlogger'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'net.pretoriusse.xtlogger'
+        minSdk 29
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+    }
+
+    // One fixed key, so a new build installs over the old one without uninstalling.
+    signingConfigs {
+        fixed {
+            storeFile file('xtlogger.keystore')
+            storePassword 'xtlogger'
+            keyAlias 'xtlogger'
+            keyPassword 'xtlogger'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.fixed
+        }
+        debug {
+            signingConfig signingConfigs.fixed
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
+    }
+}
