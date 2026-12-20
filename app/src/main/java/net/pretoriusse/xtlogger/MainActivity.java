@@ -22,11 +22,14 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -52,7 +55,10 @@ public class MainActivity extends Activity {
     private SharedPreferences prefs;
     private EditText mac;
     private Button bDrive, bPower, bStop, bNote, bShare;
-    private TextView state, big, details, logView;
+    private TextView state, big, details, logView, loadTotal;
+    private EditText carKg, people, personKg, luggageKg, trailerKg;
+    private CheckBox trailer;
+    private Button bLoad;
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -81,6 +87,43 @@ public class MainActivity extends Activity {
         col.addView(button("Find adapter", false, v -> scan()));
         space(col, 10);
 
+        // ---- load: what the car weighs on this drive (for working out force and power)
+        col.addView(text("Load on this drive", 16, TEXT, true));
+        carKg = number(prefs.getString("car_kg", "1550"));
+        people = number(prefs.getString("people", "1"));
+        personKg = number(prefs.getString("person_kg", "80"));
+        luggageKg = number(prefs.getString("luggage_kg", "0"));
+        trailerKg = number(prefs.getString("trailer_kg", "680"));
+        col.addView(row("Car, empty (tare on the licence disc), kg", carKg));
+        col.addView(row("People in the car, driver included", people));
+        col.addView(row("Average kg per person", personKg));
+        col.addView(row("Luggage, kg", luggageKg));
+        trailer = new CheckBox(this);
+        trailer.setText("Towing the trailer");
+        trailer.setTextColor(TEXT);
+        trailer.setChecked(prefs.getBoolean("trailer", false));
+        col.addView(trailer);
+        col.addView(row("Trailer with its load, kg", trailerKg));
+        loadTotal = text("", 15, TEAL, true);
+        col.addView(loadTotal);
+        bLoad = button("Load changed: apply it now", false, v -> applyLoad());
+        col.addView(bLoad);
+        TextWatcher w = new TextWatcher() {
+            public void beforeTextChanged(CharSequence c, int a, int b, int d) {
+            }
+
+            public void onTextChanged(CharSequence c, int a, int b, int d) {
+            }
+
+            public void afterTextChanged(Editable e) {
+                showTotal();
+            }
+        };
+        for (EditText e : new EditText[]{carKg, people, personKg, luggageKg, trailerKg}) e.addTextChangedListener(w);
+        trailer.setOnCheckedChangeListener((b, c) -> showTotal());
+        showTotal();
+        space(col, 10);
+
         bDrive = button("Start drive log", true, v -> start("drive"));
         bPower = button("Start power run", false, v -> start("power"));
         bStop = button("Stop and save", false, v -> stop());
@@ -104,10 +147,12 @@ public class MainActivity extends Activity {
         col.addView(bShare);
         col.addView(button("Let it run in the background (battery)", false, v -> batteryExemption()));
         space(col, 8);
-        col.addView(text("Before you drive: phone on the car charger, Torque app closed (only one app can use the "
-                + "adapter), engine running, then Start. Lock the phone and drive; the notification shows it is "
-                + "logging. Stop from here or from the notification when parked. Logs are saved in Downloads/XTrail.",
-                13, MUTED, false));
+        col.addView(text("Before you drive: phone on the car charger and fixed in the centre console so it cannot slide "
+                + "or tip (the accelerometer measures the car only if the phone moves with it), Torque app closed (only "
+                + "one app can use the adapter), engine running, then Start. Lock the phone and drive; the notification "
+                + "shows it is logging. If the load changes on the way (trailer on or off, someone gets out), change the "
+                + "numbers above and tap Load changed. Stop from here or from the notification when parked. Logs are "
+                + "saved in Downloads/XTrail.", 13, MUTED, false));
         space(col, 12);
         col.addView(text("Activity", 13, MUTED, true));
         logView = text("", 11, MUTED, false);
@@ -160,6 +205,66 @@ public class MainActivity extends Activity {
         return b;
     }
 
+    private EditText number(String value) {
+        EditText e = new EditText(this);
+        e.setText(value);
+        e.setTextColor(TEXT);
+        e.setSingleLine(true);
+        e.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        e.setMinWidth(dp(90));
+        e.setGravity(Gravity.END);
+        return e;
+    }
+
+    private LinearLayout row(String label, EditText e) {
+        LinearLayout r = new LinearLayout(this);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        TextView t = text(label, 14, MUTED, false);
+        r.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        r.addView(e, new LinearLayout.LayoutParams(dp(100), ViewGroup.LayoutParams.WRAP_CONTENT));
+        return r;
+    }
+
+    private static double num(EditText e, double dflt) {
+        try {
+            return Double.parseDouble(e.getText().toString().trim().replace(',', '.'));
+        } catch (NumberFormatException x) {
+            return dflt;
+        }
+    }
+
+    private double total() {
+        return num(carKg, 1550) + (int) num(people, 1) * num(personKg, 80) + num(luggageKg, 0)
+                + (trailer.isChecked() ? num(trailerKg, 680) : 0);
+    }
+
+    private String loadText() {
+        int p = (int) num(people, 1);
+        return String.format(Locale.ROOT, "%d %s, luggage %.0f kg, %s → %.0f kg in total", p, p == 1 ? "person" : "people",
+                num(luggageKg, 0), trailer.isChecked() ? "trailer " + Math.round(num(trailerKg, 680)) + " kg" : "no trailer",
+                total());
+    }
+
+    private void showTotal() {
+        if (loadTotal != null) loadTotal.setText("Total: " + loadText());
+    }
+
+    private void saveLoad() {
+        prefs.edit().putString("car_kg", carKg.getText().toString()).putString("people", people.getText().toString())
+                .putString("person_kg", personKg.getText().toString()).putString("luggage_kg", luggageKg.getText().toString())
+                .putString("trailer_kg", trailerKg.getText().toString()).putBoolean("trailer", trailer.isChecked()).apply();
+    }
+
+    private void applyLoad() {
+        DriveLog d = LoggerService.current;
+        if (d == null) return;
+        saveLoad();
+        d.setLoad(num(carKg, 1550), (int) num(people, 1), num(personKg, 80), num(luggageKg, 0), trailer.isChecked(),
+                num(trailerKg, 680));
+        Toast.makeText(this, "Load change logged: " + loadText(), Toast.LENGTH_LONG).show();
+    }
+
     private void space(LinearLayout col, int h) {
         View v = new View(this);
         v.setLayoutParams(new LinearLayout.LayoutParams(1, dp(h)));
@@ -202,11 +307,24 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "That is not a Bluetooth address (AA:BB:CC:DD:EE:FF).", Toast.LENGTH_LONG).show();
             return;
         }
-        prefs.edit().putString("mac", m).apply();
-        Intent i = new Intent(this, LoggerService.class).setAction(LoggerService.ACTION_START)
-                .putExtra(LoggerService.EXTRA_MAC, m).putExtra(LoggerService.EXTRA_MODE, mode);
-        startForegroundService(i);
-        LoggerService.state = "Starting…";
+        new AlertDialog.Builder(this).setTitle("Load for this drive")
+                .setMessage(loadText() + "\n\nIs that right? The weight is what turns the accelerometer into force "
+                        + "and power, so check the people and the trailer.")
+                .setPositiveButton("Start", (dlg, w) -> {
+                    prefs.edit().putString("mac", m).apply();
+                    saveLoad();
+                    Intent i = new Intent(this, LoggerService.class).setAction(LoggerService.ACTION_START)
+                            .putExtra(LoggerService.EXTRA_MAC, m).putExtra(LoggerService.EXTRA_MODE, mode)
+                            .putExtra(LoggerService.EXTRA_CAR_KG, num(carKg, 1550))
+                            .putExtra(LoggerService.EXTRA_PEOPLE, (int) num(people, 1))
+                            .putExtra(LoggerService.EXTRA_PERSON_KG, num(personKg, 80))
+                            .putExtra(LoggerService.EXTRA_LUGGAGE_KG, num(luggageKg, 0))
+                            .putExtra(LoggerService.EXTRA_TRAILER, trailer.isChecked())
+                            .putExtra(LoggerService.EXTRA_TRAILER_KG, num(trailerKg, 680));
+                    startForegroundService(i);
+                    LoggerService.state = "Starting…";
+                })
+                .setNegativeButton("Change", null).show();
     }
 
     private void stop() {
@@ -304,6 +422,8 @@ public class MainActivity extends Activity {
         bPower.setAlpha(run ? 0.4f : 1f);
         bStop.setAlpha(run ? 1f : 0.4f);
         bNote.setAlpha(bNote.isEnabled() ? 1f : 0.4f);
+        bLoad.setEnabled(run && LoggerService.current != null);
+        bLoad.setAlpha(bLoad.isEnabled() ? 1f : 0.4f);
         mac.setEnabled(!run);
         state.setText(LoggerService.state);
         state.setTextColor(LoggerService.state.startsWith("Logging") || LoggerService.state.startsWith("Saved") ? TEAL
@@ -315,9 +435,11 @@ public class MainActivity extends Activity {
             Map<String, Double> l = s.latest;
             details.setText(String.format(Locale.ROOT,
                     "%,d values · %.1f requests/s · every-ID round %.0f%%%s · %d reconnects\n"
-                            + "rpm %s · %s km/h · boost %s kPa · rail %s bar · coolant %s °C\nGPS %s\n%s",
+                            + "rpm %s · %s km/h · boost %s kPa · rail %s bar · coolant %s °C\n"
+                            + "load %.0f kg · acceleration %s m/s²\nGPS %s\n%s",
                     s.values, s.rate, s.passPct, s.passes > 0 ? " ×" + s.passes : "", s.reconnects,
                     f(l.get("rpm")), f(l.get("speed_kmh")), f(l.get("map_kpa")), f(l.get("rail_bar")), f(l.get("coolant_C")),
+                    s.totalKg, l.containsKey("acc_h") ? String.format(Locale.ROOT, "%.2f", l.get("acc_h")) : "–",
                     l.containsKey("gps_lat") ? String.format(Locale.ROOT, "%.5f, %.5f  alt %s m", l.get("gps_lat"),
                             l.get("gps_lon"), f(l.get("gps_alt_m"))) : "waiting for a fix",
                     s.lastEvent));

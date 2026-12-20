@@ -32,7 +32,7 @@ import java.util.zip.ZipOutputStream;
  * same files (raw.jsonl, values.csv, drive.csv, meta.json) plus gps.csv from the phone's GPS, all on one clock.
  */
 public class DriveLog {
-    public static final String VERSION = "drive-log android 1";
+    public static final String VERSION = "drive-log android 2";
     static final String ENGINE = "7E0/7E8";
     static final String ENGINE_RX = "7E8";
 
@@ -145,7 +145,7 @@ public class DriveLog {
 
     // ------------------------------------------------------------------ status, shown by the app
     public static final class Status {
-        public double elapsedS, distanceKm, rate, passPct;
+        public double elapsedS, distanceKm, rate, passPct, totalKg;
         public long requests, values, unanswered;
         public int cycles, reconnects, passes;
         public String car = "starting", folder = "", lastEvent = "";
@@ -189,6 +189,17 @@ public class DriveLog {
     private Writer raw, vals, wide, gps;
     private volatile Map<String, Double> gpsLast = null;
     private int gpsFixes;
+    // load (car + people + luggage + trailer), set before the drive and whenever it changes
+    private final ConcurrentLinkedQueue<Map<String, Object>> loads = new ConcurrentLinkedQueue<>();
+    private final List<Map<String, Object>> loadHistory = new ArrayList<>();
+    private double totalKg = 0;
+    // phone accelerometer, averaged into 0.1 s bins, plus the gravity direction (to find "down" and "forward" later)
+    private Writer acc;
+    private double sx, sy, sz, binStart = -1;
+    private int sn;
+    private long accRows;
+    private double gx = Double.NaN, gy = Double.NaN, gz = Double.NaN;
+    private volatile Double accH = null;
 
     /** A batch: OBD PIDs or data IDs read in one request. */
     static final class Batch {
@@ -255,6 +266,78 @@ public class DriveLog {
     /** From any thread: note typed by the passenger (trailer on, fuel stop ...). */
     public void note(String text) {
         notes.add(text);
+    }
+
+    /**
+     * Car load. Called before the drive starts and whenever it changes (trailer hitched, passenger out).
+     * Logged as an event and in meta.json "load_history", on the same clock.
+     */
+    public void setLoad(double carKg, int people, double personKg, double luggageKg, boolean trailer, double trailerKg) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("car_kg", carKg);
+        m.put("people", people);
+        m.put("person_kg", personKg);
+        m.put("luggage_kg", luggageKg);
+        m.put("trailer", trailer);
+        m.put("trailer_kg", trailer ? trailerKg : 0);
+        m.put("total_kg", carKg + people * personKg + luggageKg + (trailer ? trailerKg : 0));
+        loads.add(m);
+    }
+
+    private void drainLoads() {
+        Map<String, Object> m;
+        while ((m = loads.poll()) != null) {
+            m.put("t", r(now(), 3));
+            synchronized (this) {
+                loadHistory.add(m);
+            }
+            totalKg = ((Number) m.get("total_kg")).doubleValue();
+            event(String.format(Locale.ROOT, "load: car %s kg + %s people x %s kg + luggage %s kg%s = %s kg",
+                    Json.num((Double) m.get("car_kg")), m.get("people"), Json.num((Double) m.get("person_kg")),
+                    Json.num((Double) m.get("luggage_kg")),
+                    Boolean.TRUE.equals(m.get("trailer")) ? " + trailer " + Json.num(((Number) m.get("trailer_kg")).doubleValue()) + " kg" : ", no trailer",
+                    Json.num(totalKg)));
+        }
+    }
+
+    /** From the sensor thread: one accelerometer reading in m/s2, phone axes (includes gravity). */
+    public synchronized void accel(double ax, double ay, double az) {
+        double t = now();
+        if (binStart < 0) binStart = t;
+        sx += ax;
+        sy += ay;
+        sz += az;
+        sn++;
+        if (t - binStart < 0.1) return;
+        double mx = sx / sn, my = sy / sn, mz = sz / sn;
+        if (!Double.isNaN(gx)) { // horizontal part of the car's acceleration, for the screen
+            double g = Math.sqrt(gx * gx + gy * gy + gz * gz);
+            if (g > 1) {
+                double lx = mx - gx, ly = my - gy, lz = mz - gz;
+                double up = (lx * gx + ly * gy + lz * gz) / g;
+                double hx = lx - up * gx / g, hy = ly - up * gy / g, hz = lz - up * gz / g;
+                accH = Math.sqrt(hx * hx + hy * hy + hz * hz);
+            }
+        }
+        if (acc != null) {
+            try {
+                acc.write(Json.num(r((binStart + t) / 2, 3)) + "," + Json.num(r(mx, 4)) + "," + Json.num(r(my, 4)) + ","
+                        + Json.num(r(mz, 4)) + "," + (Double.isNaN(gx) ? ",," : Json.num(r(gx, 4)) + "," + Json.num(r(gy, 4))
+                        + "," + Json.num(r(gz, 4))) + "," + sn + "\n");
+                accRows++;
+            } catch (IOException ignored) {
+            }
+        }
+        sx = sy = sz = 0;
+        sn = 0;
+        binStart = t;
+    }
+
+    /** From the sensor thread: Android's gravity estimate in phone axes (points up, about 9.81 m/s2). */
+    public synchronized void gravity(double x, double y, double z) {
+        gx = x;
+        gy = y;
+        gz = z;
     }
 
     /** From the GPS thread: one position fix. Written to gps.csv on the logger's clock. */
@@ -700,7 +783,12 @@ public class DriveLog {
         vals.write("t_s,name,value,unit\n");
         gps = writer("gps.csv");
         gps.write("t_s,lat,lon,alt_m,speed_kmh,bearing,accuracy_m\n");
+        synchronized (this) {
+            acc = writer("accel.csv");
+            acc.write("t_s,ax,ay,az,gx,gy,gz,n\n");
+        }
         event("started " + started + ", adapter " + elm.adapterId + ", " + VERSION);
+        drainLoads();
         try {
             elm.setTarget(ENGINE);
             elm.setTimeout("19"); // 100 ms: the ECU answers well inside that
@@ -742,6 +830,7 @@ public class DriveLog {
                 double tc = now();
                 String n;
                 while ((n = notes.poll()) != null) event("note: " + n);
+                drainLoads();
                 if (tc - lastFlush >= 2) {
                     lastFlush = tc;
                     flush();
@@ -853,7 +942,7 @@ public class DriveLog {
     }
 
     private synchronized void flush() throws IOException {
-        for (Writer w : new Writer[]{raw, vals, wide, gps}) if (w != null) w.flush();
+        for (Writer w : new Writer[]{raw, vals, wide, gps, acc}) if (w != null) w.flush();
     }
 
     private void status() {
@@ -870,9 +959,12 @@ public class DriveLog {
         s.reconnects = elm.reconnects;
         s.passes = passes;
         s.passPct = slowN > 0 ? 100.0 * slowPos / slowN : 0;
+        s.totalKg = totalKg;
         s.latest = new HashMap<>(latest);
         Map<String, Double> g = gpsLast;
         if (g != null) s.latest.putAll(g);
+        Double h = accH;
+        if (h != null) s.latest.put("acc_h", h);
         s.folder = dir.getAbsolutePath();
         s.lastEvent = events.isEmpty() ? "" : String.valueOf(events.get(events.size() - 1).get("event"));
         listener.status(s);
@@ -915,8 +1007,12 @@ public class DriveLog {
         st.put("full_passes", passes);
         st.put("distance_km", r(distKm, 2));
         st.put("gps_fixes", gpsFixes);
+        st.put("accel_rows", accRows);
         meta.put("stats", st);
         meta.put("snapshots", snap);
+        synchronized (this) {
+            meta.put("load_history", new ArrayList<>(loadHistory));
+        }
         synchronized (this) {
             meta.put("events", new ArrayList<>(events));
         }
@@ -926,9 +1022,13 @@ public class DriveLog {
         notesMap.put("dids", "7E0_XXXX values are raw unsigned big-endian counts (up to 4 bytes) or hex");
         notesMap.put("map_kpa", "this ECU scales PID 0B by 10 (PID 4F)");
         notesMap.put("gps", "gps.csv: phone GPS on the same clock as the other files (t_s)");
+        notesMap.put("accel", "accel.csv: phone accelerometer (includes gravity), m/s2 in phone axes, 0.1 s means; "
+                + "gx..gz = Android gravity estimate. Along the direction of travel the reading is a + g*sin(grade), "
+                + "the force per kg the drivetrain supplies apart from drag. The phone must stay fixed in the car.");
+        notesMap.put("load", "load_history: car + people + luggage + trailer mass from the time it was set (t)");
         meta.put("notes", notesMap);
         synchronized (this) {
-            for (Writer w : new Writer[]{raw, vals, wide, gps}) {
+            for (Writer w : new Writer[]{raw, vals, wide, gps, acc}) {
                 if (w != null) {
                     try {
                         w.close();
@@ -936,7 +1036,7 @@ public class DriveLog {
                     }
                 }
             }
-            raw = vals = wide = gps = null;
+            raw = vals = wide = gps = acc = null;
         }
         try (Writer w = writer("meta.json")) {
             w.write(Json.of(meta));

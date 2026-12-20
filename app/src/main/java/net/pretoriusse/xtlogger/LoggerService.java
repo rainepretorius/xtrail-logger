@@ -13,12 +13,18 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
@@ -47,6 +53,8 @@ public class LoggerService extends Service {
     public static final String ACTION_STOP = "stop";
     public static final String EXTRA_MAC = "mac";
     public static final String EXTRA_MODE = "mode";
+    public static final String EXTRA_CAR_KG = "car_kg", EXTRA_PEOPLE = "people", EXTRA_PERSON_KG = "person_kg",
+            EXTRA_LUGGAGE_KG = "luggage_kg", EXTRA_TRAILER = "trailer", EXTRA_TRAILER_KG = "trailer_kg";
     private static final String CHANNEL = "logging";
     private static final int NOTE_ID = 1;
 
@@ -65,6 +73,9 @@ public class LoggerService extends Service {
     private LocationManager locationManager;
     private LocationListener locationListener;
     private long lastNotify = 0;
+    private SensorManager sensorManager;
+    private SensorEventListener sensorListener;
+    private HandlerThread sensorThread;
 
     public static void log(String msg) {
         String line = new SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(new Date()) + "  " + msg;
@@ -105,13 +116,19 @@ public class LoggerService extends Service {
             running = true;
             status = null;
             startGps();
-            worker = new Thread(() -> work(mac, mode == null ? "drive" : mode), "drive-log");
+            startSensors();
+            final double carKg = intent.getDoubleExtra(EXTRA_CAR_KG, 1550), personKg = intent.getDoubleExtra(EXTRA_PERSON_KG, 80);
+            final double luggageKg = intent.getDoubleExtra(EXTRA_LUGGAGE_KG, 0), trailerKg = intent.getDoubleExtra(EXTRA_TRAILER_KG, 680);
+            final int people = intent.getIntExtra(EXTRA_PEOPLE, 1);
+            final boolean trailer = intent.getBooleanExtra(EXTRA_TRAILER, false);
+            worker = new Thread(() -> work(mac, mode == null ? "drive" : mode,
+                    d -> d.setLoad(carKg, people, personKg, luggageKg, trailer, trailerKg)), "drive-log");
             worker.start();
         }
         return START_NOT_STICKY;
     }
 
-    private void work(String mac, String mode) {
+    private void work(String mac, String mode, java.util.function.Consumer<DriveLog> setup) {
         Elm.Log lg = LoggerService::log;
         try {
             state = "Connecting to the adapter…";
@@ -124,6 +141,7 @@ public class LoggerService extends Service {
             try (InputStream dids = getAssets().open("dids.txt")) {
                 dl = new DriveLog(elm, dids, root, mode, () -> stopFlag, this::onStatus, lg);
             }
+            setup.accept(dl);
             current = dl;
             File zip = dl.run();
             elm.close();
@@ -139,6 +157,7 @@ public class LoggerService extends Service {
         } finally {
             current = null;
             stopGps();
+            stopSensors();
             if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
             running = false;
             worker = null;
@@ -235,6 +254,45 @@ public class LoggerService extends Service {
         } catch (Exception e) {
             log("GPS not available: " + e.getMessage());
         }
+    }
+
+    // ------------------------------------------------------------------ accelerometer
+    /** The phone sits fixed in the car, so its accelerometer measures the car (100 Hz, averaged to 0.1 s). */
+    private void startSensors() {
+        sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
+        Sensor a = sensorManager == null ? null : sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+        if (a == null) {
+            log("No accelerometer on this phone.");
+            return;
+        }
+        Sensor g = sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY);
+        sensorThread = new HandlerThread("sensors");
+        sensorThread.start();
+        Handler h = new Handler(sensorThread.getLooper());
+        sensorListener = new SensorEventListener() {
+            @Override
+            public void onSensorChanged(SensorEvent e) {
+                DriveLog d = current;
+                if (d == null) return;
+                if (e.sensor.getType() == Sensor.TYPE_ACCELEROMETER) d.accel(e.values[0], e.values[1], e.values[2]);
+                else if (e.sensor.getType() == Sensor.TYPE_GRAVITY) d.gravity(e.values[0], e.values[1], e.values[2]);
+            }
+
+            @Override
+            public void onAccuracyChanged(Sensor sensor, int accuracy) {
+            }
+        };
+        sensorManager.registerListener(sensorListener, a, 10000, h);
+        if (g != null) sensorManager.registerListener(sensorListener, g, 100000, h);
+        else log("No gravity sensor: only the raw accelerometer is logged.");
+    }
+
+    private void stopSensors() {
+        try {
+            if (sensorManager != null && sensorListener != null) sensorManager.unregisterListener(sensorListener);
+        } catch (Exception ignored) {
+        }
+        if (sensorThread != null) sensorThread.quitSafely();
     }
 
     private void stopGps() {
